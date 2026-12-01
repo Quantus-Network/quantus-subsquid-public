@@ -22,6 +22,7 @@ import {
     createEvents,
     applyAccountFlags,
     createMinerRewards,
+    splitWormholeExitCredits,
     processBlockchainData,
     createExtrinsics,
 } from "./main";
@@ -475,7 +476,6 @@ describe("createMultisigProposals", () => {
         minerRewardEvents: [],
         treasuryRewardEvents: [],
         feesCollectedEvents: [],
-        transferEvents: [],
         reversibleTransferEvents: [],
         reversibleTransferCancelledEvents: [],
         reversibleTransferExecutedEvents: [],
@@ -1450,7 +1450,6 @@ const emptyProcessedEvents = (): ProcessedEvents => ({
     minerRewardEvents: [],
     treasuryRewardEvents: [],
     feesCollectedEvents: [],
-    transferEvents: [],
     reversibleTransferEvents: [],
     reversibleTransferCancelledEvents: [],
     reversibleTransferExecutedEvents: [],
@@ -1522,10 +1521,12 @@ describe("updateAndCreateAccounts — wormhole miner volume fee", () => {
 
     const baseEvent = { block: "block-1", timestamp: new Date() };
 
+    // Pre-spec-144 order: ProofVerified, then the exit payouts.
     const addWormholeExit = (events: ProcessedEvents, exitTo: string, exitAmount: bigint, minerFee: bigint) => {
         events.wormholeProofVerifiedEvents.push({
             id: "evt-pv",
             ...baseEvent,
+            eventIndex: 0,
             extrinsicId: EXT_ID,
             exitAmount,
             nullifiers: [],
@@ -1533,6 +1534,8 @@ describe("updateAndCreateAccounts — wormhole miner volume fee", () => {
         events.wormholeNativeTransferredEvents.push({
             id: "evt-nt-exit",
             ...baseEvent,
+            eventIndex: 1,
+            fee: 0n,
             extrinsicId: EXT_ID,
             from: MINT_ADDR,
             to: exitTo,
@@ -1589,6 +1592,8 @@ describe("updateAndCreateAccounts — wormhole miner volume fee", () => {
         events.wormholeNativeTransferredEvents.push({
             id: "evt-nt-reward",
             ...baseEvent,
+            eventIndex: 0,
+            fee: 0n,
             from: MINT_ADDR,
             to: AUTHOR_ADDR,
             amount: MINER_FEE,
@@ -1636,6 +1641,84 @@ describe("updateAndCreateAccounts — wormhole miner volume fee", () => {
 
         expect(accounts.get(AUTHOR_ADDR)?.free).toEqual(MINER_FEE);
     });
+
+    const AGGREGATOR_ADDR = "qzAggregator";
+    const REBATE = 10_000_000_000n;
+
+    // Spec 145+ order: exit payouts, ProofVerified, then the rebate and miner fee leaves.
+    const addLeafFeeExit = (events: ProcessedEvents) => {
+        const credit = (id: string, eventIndex: number, to: string, amount: bigint) =>
+            events.wormholeNativeTransferredEvents.push({
+                id,
+                ...baseEvent,
+                eventIndex,
+                fee: 0n,
+                extrinsicId: EXT_ID,
+                from: MINT_ADDR,
+                to,
+                amount,
+                transferCount: 0n,
+                leafIndex: 0n,
+            });
+        credit("evt-nt-exit-1", 0, EXIT_ADDR, EXIT_AMOUNT);
+        credit("evt-nt-exit-2", 1, EXIT_ADDR, EXIT_AMOUNT);
+        events.wormholeProofVerifiedEvents.push({
+            id: "evt-pv",
+            ...baseEvent,
+            eventIndex: 2,
+            extrinsicId: EXT_ID,
+            exitAmount: 2n * EXIT_AMOUNT,
+            nullifiers: [],
+        });
+        credit("evt-nt-rebate", 3, AGGREGATOR_ADDR, REBATE);
+        credit("evt-nt-fee", 4, AUTHOR_ADDR, MINER_FEE);
+        events.wormholeMinerVolumeFeeEvents.push({
+            id: "evt-fee",
+            ...baseEvent,
+            extrinsicId: EXT_ID,
+            miner: AUTHOR_ADDR,
+            amount: MINER_FEE,
+        });
+    };
+
+    it("credits a fee recorded as a NativeTransferred only once (spec 145+)", async () => {
+        const events = emptyProcessedEvents();
+        addLeafFeeExit(events);
+
+        const { accounts } = await updateAndCreateAccounts(mockCtx as any, events);
+
+        expect(accounts.get(EXIT_ADDR)?.free).toEqual(2n * EXIT_AMOUNT);
+        expect(accounts.get(AGGREGATOR_ADDR)?.free).toEqual(REBATE);
+        expect(accounts.get(AUTHOR_ADDR)?.free).toEqual(MINER_FEE);
+    });
+
+    it("splitWormholeExitCredits separates exits from the fee leaves that follow ProofVerified", () => {
+        const events = emptyProcessedEvents();
+        addLeafFeeExit(events);
+
+        const credits = splitWormholeExitCredits(events).get(EXT_ID);
+
+        expect(credits?.exits.map((e) => e.id)).toEqual(["evt-nt-exit-1", "evt-nt-exit-2"]);
+        expect(credits?.feeCredits.map((e) => e.id)).toEqual(["evt-nt-rebate", "evt-nt-fee"]);
+    });
+
+    it("splitWormholeExitCredits treats every credit after ProofVerified as an exit before spec 144", () => {
+        const events = emptyProcessedEvents();
+        addWormholeExit(events, EXIT_ADDR, EXIT_AMOUNT, 0n);
+
+        const credits = splitWormholeExitCredits(events).get(EXT_ID);
+
+        expect(credits?.exits.map((e) => e.id)).toEqual(["evt-nt-exit"]);
+        expect(credits?.feeCredits).toEqual([]);
+    });
+
+    it("splitWormholeExitCredits fails when the exits do not add up to ProofVerified", () => {
+        const events = emptyProcessedEvents();
+        addLeafFeeExit(events);
+        events.wormholeProofVerifiedEvents[0].exitAmount = EXIT_AMOUNT;
+
+        expect(() => splitWormholeExitCredits(events)).toThrow(/sum to/);
+    });
 });
 
 describe("updateAndCreateAccounts — block-1 genesis leaves", () => {
@@ -1665,6 +1748,8 @@ describe("updateAndCreateAccounts — block-1 genesis leaves", () => {
     const sentinelMint = (id: string, block: string, to: string, amount: bigint): WormholeNativeTransferredEvent => ({
         id,
         block,
+        eventIndex: 0,
+        fee: 0n,
         timestamp: new Date(),
         from: MINTING_ACCOUNT_ADDRESS,
         to,
@@ -1902,7 +1987,7 @@ describe("createEvents — transfer block height", () => {
     // Real SS58 addresses: createEvents hashes both parties with decodeAddress.
     const SENDER_ADDR = "qzjVsKygc34wWPcC5gaRArB5PZPV92h1BTzEaY8kQHuBs9Kjk";
 
-    it("denormalizes the block height onto each transfer", () => {
+    it("denormalizes the block height and the emitting extrinsic fee onto each transfer", () => {
         const block = new Block({
             id: "block-9",
             height: 9,
@@ -1929,7 +2014,9 @@ describe("createEvents — transfer block height", () => {
         processed.wormholeNativeTransferredEvents.push({
             id: "t-1",
             block: block.id,
+            eventIndex: 0,
             timestamp: block.timestamp,
+            fee: 7n,
             from: SENDER_ADDR,
             to: MULTISIG_ADDR,
             amount: 5n,
@@ -1959,6 +2046,7 @@ describe("createEvents — transfer block height", () => {
 
         expect(transfers).toHaveLength(1);
         expect(transfers[0].blockHeight).toBe(9);
+        expect(transfers[0].fee).toBe(7n);
     });
 });
 
@@ -2197,11 +2285,17 @@ describe("extrinsic replayed in a later block (same hash)", () => {
             {
                 id: `${extrinsicId}-event`,
                 name: "System.Remarked",
-                extrinsic: { id: extrinsicId, hash: REPLAYED_HASH, index: 1, success: true, fee: 1n },
-                call: {
-                    name: "Balances.transfer_allow_death",
-                    args: {},
-                    origin: { __kind: "system", value: { __kind: "Signed", value: SIGNER } },
+                extrinsic: {
+                    id: extrinsicId,
+                    hash: REPLAYED_HASH,
+                    index: 1,
+                    success: true,
+                    fee: 1n,
+                    call: {
+                        name: "Balances.transfer_allow_death",
+                        args: {},
+                        origin: { __kind: "system", value: { __kind: "Signed", value: SIGNER } },
+                    },
                 },
             },
         ],

@@ -208,18 +208,6 @@ export const getScheduledAt = (executedAt: ScheduleDispatchTime, ctx: BlockTimeC
     }
 };
 
-export const createTransferKey = ({
-    from,
-    to,
-    amount,
-    block,
-}: {
-    from: string;
-    to: string;
-    amount: bigint;
-    block: string;
-}): string => `${from}:${to}:${amount}:${block}`;
-
 export const multisigProposalKey = (multisigAddress: string, proposalId: number): string =>
     `${multisigAddress}-${proposalId}`;
 
