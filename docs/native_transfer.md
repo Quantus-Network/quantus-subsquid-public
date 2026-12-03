@@ -71,4 +71,4 @@ If you already index `Balances.Transfer` / `Balances.Minted`, **do not also trea
 
 ### This indexer
 
-Quantus Subsquid uses **`NativeTransferred` only** for `Transfer` entities (`Balances.Transfer` supplies fee/extrinsic hash lookup). [`UnifiedTransaction`](./unified_transaction.md) projects each movement once: wormhole-exit Transfers are typed `WORMHOLE` (not also as `IMMEDIATE` plus an aggregate wormhole row), and reversible settlements appear only as `EXECUTED_REVERSIBLE`.
+Quantus Subsquid uses **`NativeTransferred` only** for `Transfer` entities; each one carries the fee and hash of the extrinsic that emitted it. In a wormhole exit extrinsic only the exit payouts become `WormholeOutput` rows; the aggregator rebate and the block author's fee share are `Transfer`s too, but not outputs. [`UnifiedTransaction`](./unified_transaction.md) projects each movement once: wormhole-exit Transfers are typed `WORMHOLE` (not also as `IMMEDIATE` plus an aggregate wormhole row), and reversible settlements appear only as `EXECUTED_REVERSIBLE`.

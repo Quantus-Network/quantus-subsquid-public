@@ -15,17 +15,6 @@ export interface ExtrinsicData {
     fee: bigint;
 }
 
-export interface TransferEvent {
-    id: string;
-    block: string;
-    timestamp: Date;
-    extrinsicId?: string;
-    from: string;
-    to: string;
-    amount: bigint;
-    fee?: bigint;
-}
-
 export interface ReversibleTransferEvent {
     id: string;
     block: string;
@@ -128,8 +117,12 @@ export interface HighSecuritySetEventData {
 export interface WormholeNativeTransferredEvent {
     id: string;
     block: string;
+    /** Position of the event in its block */
+    eventIndex: number;
     timestamp: Date;
     extrinsicId?: string;
+    /** Fee of the emitting extrinsic, 0 outside extrinsics */
+    fee: bigint;
     from: string;
     to: string;
     amount: bigint;
@@ -141,6 +134,8 @@ export interface WormholeNativeTransferredEvent {
 export interface WormholeProofVerifiedEvent {
     id: string;
     block: string;
+    /** Position of the event in its block */
+    eventIndex: number;
     timestamp: Date;
     extrinsicId?: string;
     exitAmount: bigint;
@@ -287,7 +282,6 @@ export interface ProcessedEvents {
     minerRewardEvents: MinerRewardEvent[];
     treasuryRewardEvents: TreasuryRewardEvent[];
     feesCollectedEvents: FeesCollectedEvent[];
-    transferEvents: TransferEvent[];
     reversibleTransferEvents: ReversibleTransferEvent[];
     reversibleTransferCancelledEvents: ReversibleTransferCancelledEvent[];
     reversibleTransferExecutedEvents: ReversibleTransferExecutedEvent[];
