@@ -23,7 +23,6 @@ export const processor = new SubstrateBatchProcessor()
     })
     .addEvent({
         name: [
-            events.balances.transfer.name,
             events.balances.balanceSet.name,
             events.balances.deposit.name,
             events.balances.dustLost.name,
@@ -76,7 +75,7 @@ export const processor = new SubstrateBatchProcessor()
             events.system.codeUpdated.name,
         ],
         extrinsic: true,
-        call: true,
+        stack: true,
     })
     .setFields({
         event: {

@@ -62,7 +62,6 @@ import {
     ReversibleTransferCancelledEvent,
     ReversibleTransferEvent,
     ReversibleTransferExecutedEvent,
-    TransferEvent,
     AccountBalanceEvent,
     BalanceSetEvent,
     ReserveRepatriatedEvent,
@@ -111,7 +110,6 @@ import {
     readVestingLaunch,
     readVestingSchedules,
     VestingScheduleRow,
-    createTransferKey,
     multisigProposalKey,
     computeProposalBurnedFee,
     getProposalFeeParams,
@@ -485,7 +483,6 @@ function filterLargeArgs(args: Record<string, unknown>): Record<string, unknown>
 
 export async function processBlockchainData(ctx: ProcessorContext<Store>): Promise<ProcessedEvents> {
     const blocks: Map<string, Block> = new Map();
-    const transferEvents: TransferEvent[] = [];
     const endowedEvents: AccountBalanceEvent[] = [];
     const dustLostEvents: AccountBalanceEvent[] = [];
     const balanceSetEvents: BalanceSetEvent[] = [];
@@ -576,9 +573,9 @@ export async function processBlockchainData(ctx: ProcessorContext<Store>): Promi
             const fee = event.extrinsic?.fee || 0n;
 
             if (event.extrinsic && extrinsicId && !extrinsics.has(extrinsicId)) {
-                const call = event.call;
+                const call = event.extrinsic.call;
                 if (call) {
-                    // Parse pallet and call name from call.name (e.g., "Balances.transfer_keep_alive")
+                    // Root call of the extrinsic (e.g., "Utility.batch_all"), not the nested call that emitted the event
                     const [pallet, callName] = call.name.split(".");
 
                     // Extract signer from call origin (if signed)
@@ -629,26 +626,6 @@ export async function processBlockchainData(ctx: ProcessorContext<Store>): Promi
                         who: ss58Encode(account),
                         amount: amount,
                     });
-                    break;
-                }
-                case events.balances.transfer.name: {
-                    const {
-                        from: transferFrom,
-                        to: transferTo,
-                        amount: transferAmount,
-                    } = events.balances.transfer.v126.decode(event);
-
-                    transferEvents.push({
-                        id: event.id,
-                        block: block.header.id,
-                        timestamp: new Date(block.header.timestamp),
-                        extrinsicId: extrinsicId,
-                        from: ss58Encode(transferFrom),
-                        to: ss58Encode(transferTo),
-                        amount: transferAmount,
-                        fee,
-                    });
-
                     break;
                 }
                 case events.balances.balanceSet.name: {
@@ -1014,8 +991,10 @@ export async function processBlockchainData(ctx: ProcessorContext<Store>): Promi
                     wormholeNativeTransferredEvents.push({
                         id: event.id,
                         block: block.header.id,
+                        eventIndex: event.index,
                         timestamp: new Date(block.header.timestamp),
                         extrinsicId: extrinsicId,
+                        fee,
                         from: ss58Encode(from),
                         to: ss58Encode(to),
                         amount: amount,
@@ -1037,6 +1016,7 @@ export async function processBlockchainData(ctx: ProcessorContext<Store>): Promi
                     wormholeProofVerifiedEvents.push({
                         id: event.id,
                         block: block.header.id,
+                        eventIndex: event.index,
                         timestamp: new Date(block.header.timestamp),
                         extrinsicId: extrinsicId,
                         exitAmount: exitAmount,
@@ -1333,7 +1313,6 @@ export async function processBlockchainData(ctx: ProcessorContext<Store>): Promi
         minerRewardEvents,
         treasuryRewardEvents,
         feesCollectedEvents,
-        transferEvents,
         reversibleTransferEvents,
         reversibleTransferCancelledEvents,
         reversibleTransferExecutedEvents,
@@ -1654,14 +1633,25 @@ export async function updateAndCreateAccounts(
         who.free -= t.amount;
     }
 
-    // Wormhole volume fees paid to the block author. Upgraded runtimes emit an
-    // explicit Wormhole.MinerVolumeFeePaid event — credit it directly.
+    // Wormhole volume fees paid to the block author. From spec 136 the runtime emits
+    // Wormhole.MinerVolumeFeePaid; from spec 145 the fee is also recorded as a
+    // NativeTransferred fee credit, which is already credited above.
+    const exitCredits = splitWormholeExitCredits(processedEvents);
     const extrinsicsWithFeeEvent = new Set(
         processedEvents.wormholeMinerVolumeFeeEvents
             .map((e) => e.extrinsicId)
             .filter((id): id is string => Boolean(id)),
     );
     for (const t of processedEvents.wormholeMinerVolumeFeeEvents) {
+        assert(t.extrinsicId, `MinerVolumeFeePaid ${t.id} has no extrinsic`);
+        const feeCredits = exitCredits.get(t.extrinsicId)?.feeCredits ?? [];
+        if (feeCredits.length > 0) {
+            assert(
+                feeCredits.some((c) => c.to === t.miner && c.amount === t.amount),
+                `MinerVolumeFeePaid ${t.id} has no matching NativeTransferred`,
+            );
+            continue;
+        }
         const miner = getOrCreateAccount(t.miner, lastBlockHeight);
         miner.free += t.amount;
     }
@@ -1674,20 +1664,11 @@ export async function updateAndCreateAccounts(
     // ProofVerified extrinsic that is not matched by a NativeTransferred — except in
     // extrinsics where MinerVolumeFeePaid already covered it. All other Minted events
     // are intentionally ignored to avoid double-counting.
-    const proofVerifiedExtrinsics = new Set(
-        processedEvents.wormholeProofVerifiedEvents.map((e) => e.extrinsicId).filter((id): id is string => Boolean(id)),
-    );
-    const unmatchedExitsByExtrinsic = new Map<string, WormholeNativeTransferredEvent[]>();
-    for (const t of processedEvents.wormholeNativeTransferredEvents) {
-        if (!t.extrinsicId || !proofVerifiedExtrinsics.has(t.extrinsicId)) continue;
-        const exits = unmatchedExitsByExtrinsic.get(t.extrinsicId) ?? [];
-        exits.push(t);
-        unmatchedExitsByExtrinsic.set(t.extrinsicId, exits);
-    }
+    const unmatchedExitsByExtrinsic = new Map([...exitCredits].map(([id, c]) => [id, [...c.exits, ...c.feeCredits]]));
 
     for (const t of processedEvents.mintedEvents) {
         const who = getOrCreateAccount(t.who, lastBlockHeight);
-        if (!t.extrinsicId || !proofVerifiedExtrinsics.has(t.extrinsicId)) continue;
+        if (!t.extrinsicId || !exitCredits.has(t.extrinsicId)) continue;
         // Already credited via the explicit MinerVolumeFeePaid event above.
         if (extrinsicsWithFeeEvent.has(t.extrinsicId)) continue;
         const exits = unmatchedExitsByExtrinsic.get(t.extrinsicId) ?? [];
@@ -2587,11 +2568,48 @@ export async function createMinerRewards(
     return { minerRewards, blocks: Object.values(existingBlocks), accountStatsMap, newMiners };
 }
 
+export interface WormholeExitCredits {
+    proof: WormholeProofVerifiedEvent;
+    exits: WormholeNativeTransferredEvent[];
+    /** Aggregator rebate and block author's fee share */
+    feeCredits: WormholeNativeTransferredEvent[];
+}
+
+/**
+ * Split the NativeTransferred events of each wormhole exit extrinsic into exit payouts and fee
+ * credits. Before spec 144 exits follow ProofVerified and fees get no leaf; from spec 144 exits
+ * precede ProofVerified, and from spec 145 the fee leaves follow it.
+ */
+export function splitWormholeExitCredits(processedEvents: ProcessedEvents): Map<string, WormholeExitCredits> {
+    const transfersByExtrinsic = new Map<string, WormholeNativeTransferredEvent[]>();
+    for (const t of processedEvents.wormholeNativeTransferredEvents) {
+        if (!t.extrinsicId) continue;
+        const group = transfersByExtrinsic.get(t.extrinsicId) ?? [];
+        group.push(t);
+        transfersByExtrinsic.set(t.extrinsicId, group);
+    }
+
+    const credits = new Map<string, WormholeExitCredits>();
+    for (const proof of processedEvents.wormholeProofVerifiedEvents) {
+        const extId = proof.extrinsicId;
+        assert(extId, `ProofVerified ${proof.id} has no extrinsic`);
+        assert(!credits.has(extId), `Extrinsic ${extId} has more than one ProofVerified`);
+        const transfers = transfersByExtrinsic.get(extId) ?? [];
+        const beforeProof = transfers.filter((t) => t.eventIndex < proof.eventIndex);
+        const exits = beforeProof.length > 0 ? beforeProof : transfers;
+        const exitTotal = exits.reduce((sum, t) => sum + t.amount, 0n);
+        assert(
+            exitTotal === proof.exitAmount,
+            `Exits of ${extId} sum to ${exitTotal} but ProofVerified reports ${proof.exitAmount}`,
+        );
+        credits.set(extId, { proof, exits, feeCredits: transfers.filter((t) => !exits.includes(t)) });
+    }
+    return credits;
+}
+
 /**
  * Create WormholeExtrinsic and WormholeOutput entities with pre-computed privacy scores.
- *
- * Groups NativeTransferred events by extrinsic id. Each extrinsic represents one
- * proof verification containing one or more exit outputs.
+ * Each exit extrinsic verifies one proof that pays out one or more exit outputs.
  */
 async function createWormholeOutputs(
     ctx: ProcessorContext<Store>,
@@ -2605,9 +2623,8 @@ async function createWormholeOutputs(
     nullifiers: WormholeNullifier[];
     newCreatedAccounts: number;
 }> {
-    const wormholeEvents = processedEvents.wormholeNativeTransferredEvents;
-    const proofVerifiedEvents = processedEvents.wormholeProofVerifiedEvents;
-    if (wormholeEvents.length === 0 || proofVerifiedEvents.length === 0) {
+    const exitExtrinsics = [...splitWormholeExitCredits(processedEvents)].filter(([, c]) => c.exits.length > 0);
+    if (exitExtrinsics.length === 0) {
         return { wormholeExtrinsics: [], outputs: [], nullifiers: [], newCreatedAccounts: 0 };
     }
 
@@ -2616,38 +2633,19 @@ async function createWormholeOutputs(
     const FEE_BPS = 10;
     const K_MAX = 16;
 
-    // Only include NativeTransferred events from extrinsics that also have ProofVerified.
-    // This filters out deposit transfers (batch transfers to wormhole addresses) which
-    // also emit NativeTransferred via the proof recorder extension.
-    const verifiedExtrinsicIds = new Set<string>();
-    for (const pv of proofVerifiedEvents) {
-        if (pv.extrinsicId) verifiedExtrinsicIds.add(pv.extrinsicId);
-    }
-
-    // Group only verified events by extrinsic id
-    const grouped = new Map<string, typeof wormholeEvents>();
-    for (const e of wormholeEvents) {
-        if (!e.extrinsicId || !verifiedExtrinsicIds.has(e.extrinsicId)) continue;
-        const group = grouped.get(e.extrinsicId) ?? [];
-        group.push(e);
-        grouped.set(e.extrinsicId, group);
-    }
-
-    const exitAccountIds = [...grouped.values()].flatMap((events) => events.map((e) => e.to));
+    const exitAccountIds = exitExtrinsics.flatMap(([, c]) => c.exits.map((e) => e.to));
     const createdExitAccounts = await ensureAccountsInMap(ctx, accounts, exitAccountIds);
 
     const wormholeExtrinsics: WormholeExtrinsic[] = [];
     const outputs: WormholeOutput[] = [];
     const nullifiers: WormholeNullifier[] = [];
 
-    for (const [extId, events] of grouped) {
+    for (const [extId, { proof, exits: events }] of exitExtrinsics) {
         const first = events[0];
         const block = processedEvents.blocks.get(first.block);
         const outputCount = events.length;
         const kMin = Math.max(1, Math.ceil(outputCount / 2));
-
-        let totalAmount = 0n;
-        for (const e of events) totalAmount += e.amount;
+        const totalAmount = proof.exitAmount;
 
         // Privacy score is computed on the total exit amount for the whole extrinsic.
         // An observer sees the total and tries to link it to deposit subsets.
@@ -2694,25 +2692,18 @@ async function createWormholeOutputs(
             );
         }
 
-        // Create nullifier entities from the ProofVerified event for this extrinsic
-        const proofEvent = proofVerifiedEvents.find((pv) => pv.extrinsicId === extId);
-        if (proofEvent && proofEvent.nullifiers) {
-            for (let i = 0; i < proofEvent.nullifiers.length; i++) {
-                const nullifierBytes = proofEvent.nullifiers[i];
-                const nullifierHex = Buffer.from(nullifierBytes).toString("hex");
-                const nullifierHash = computeAccountIdHash(nullifierBytes);
-                nullifiers.push(
-                    new WormholeNullifier({
-                        id: `${wormholeExtrinsic.id}-nullifier-${i}`,
-                        nullifier: nullifierHex,
-                        nullifierHash: nullifierHash,
-                        wormholeExtrinsic: wormholeExtrinsic,
-                        block: block,
-                        timestamp: first.timestamp,
-                    }),
-                );
-            }
-        }
+        proof.nullifiers.forEach((nullifierBytes, i) => {
+            nullifiers.push(
+                new WormholeNullifier({
+                    id: `${wormholeExtrinsic.id}-nullifier-${i}`,
+                    nullifier: Buffer.from(nullifierBytes).toString("hex"),
+                    nullifierHash: computeAccountIdHash(nullifierBytes),
+                    wormholeExtrinsic: wormholeExtrinsic,
+                    block: block,
+                    timestamp: first.timestamp,
+                }),
+            );
+        });
     }
 
     return {
@@ -2748,7 +2739,6 @@ export function createEvents(
     highSecuritySetEvents: HighSecuritySet[];
 } {
     const {
-        transferEvents,
         errorEvents: errorEventData,
         highSecuritySetEvents: highSecuritySetEventData,
         wormholeNativeTransferredEvents,
@@ -2767,38 +2757,6 @@ export function createEvents(
         executedReversiblesByTxId.set(er.txId, er);
     }
 
-    // Build lookup for fee and extrinsic id from Transfer events.
-    // Uses array to support duplicate (from,to,amount,block) transfers.
-    //
-    // Example with 3 identical transfers (alice→bob, 5 quan)
-    //
-    // wormholeNativeTransferredEvents:
-    //   {from:"alice", to:"bob", amount:5n, fee:1n, ...}
-    //   {from:"alice", to:"bob", amount:5n, fee:5n, ...}
-    //   {from:"alice", to:"bob", amount:5n, fee:30n, ...}
-    //
-    // After building map:
-    //   feeLookup = Map {
-    //     "alice:bob:5:block123" => [1n, 5n, 30n]
-    //   }
-    //
-    // When processing transferEvents (same key):
-    //   1st transfer → .shift() → 1n, array becomes [5n, 30n]
-    //   2nd transfer → .shift() → 5n, array becomes [30n]
-    //   3rd transfer → .shift() → 30n, array becomes []
-
-    const feeLookup = new Map<string, bigint[]>();
-    const extrinsicIdLookup = new Map<string, string[]>();
-    for (const evt of transferEvents) {
-        const key = createTransferKey(evt);
-        if (!feeLookup.has(key)) feeLookup.set(key, []);
-        feeLookup.get(key)!.push(evt.fee ?? 0n);
-        if (evt.extrinsicId) {
-            if (!extrinsicIdLookup.has(key)) extrinsicIdLookup.set(key, []);
-            extrinsicIdLookup.get(key)!.push(evt.extrinsicId);
-        }
-    }
-
     // Create Transfer events
     for (const t of wormholeNativeTransferredEvents) {
         const block = blocks.get(t.block);
@@ -2810,12 +2768,7 @@ export function createEvents(
         const fromHash = computeAddressHash(t.from);
         const toHash = computeAddressHash(t.to);
 
-        const transferKey = createTransferKey(t);
-        const availableFee = feeLookup.get(transferKey);
-        const fee = availableFee?.shift();
-
-        const extId = t.extrinsicId ?? extrinsicIdLookup.get(transferKey)?.shift();
-        const extrinsic = extId ? extrinsics.get(extId) : undefined;
+        const extrinsic = t.extrinsicId ? extrinsics.get(t.extrinsicId) : undefined;
         const transferCount = t.transferCount;
         const leafIndex = t.leafIndex;
 
@@ -2828,7 +2781,7 @@ export function createEvents(
             from,
             to,
             amount: t.amount,
-            fee: fee ?? 0n,
+            fee: t.fee,
             fromHash,
             toHash,
             transferCount,
@@ -3738,8 +3691,8 @@ function statusFromExecutedReversible(executed: ExecutedReversibleTransfer): Uni
 
 /**
  * Fee for a Transfer-backed WORMHOLE row.
- * Transfer.fee comes only from matching Balances.Transfer events; wormhole exits are
- * mint paths so t.fee is usually 0n. Prefer non-zero t.fee, otherwise attribute
+ * Transfer.fee is the fee of the emitting extrinsic; wormhole exits are unsigned
+ * so t.fee is usually 0n. Prefer non-zero t.fee, otherwise attribute
  * extrinsic fee once (to the first output of the exit) so multi-output exits do not
  * multiply the fee.
  */
