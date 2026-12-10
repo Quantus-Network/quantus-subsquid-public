@@ -93,6 +93,12 @@ export interface ReserveRepatriatedEvent extends BalanceEventData {
     destinationStatus: string;
 }
 
+/** Balances.TransferOnHold: held balance of `source` paid out to `dest`. */
+export interface TransferOnHoldEvent extends BalanceEventData {
+    source: string;
+    dest: string;
+}
+
 export interface ErrorEventData {
     id: string;
     block: string;
@@ -305,6 +311,10 @@ export interface ProcessedEvents {
     unlockedEvents: AccountBalanceEvent[];
     frozenEvents: AccountBalanceEvent[];
     thawedEvents: AccountBalanceEvent[];
+    heldEvents: AccountBalanceEvent[];
+    releasedEvents: AccountBalanceEvent[];
+    burnedHeldEvents: AccountBalanceEvent[];
+    transferOnHoldEvents: TransferOnHoldEvent[];
     errorEvents: ErrorEventData[];
     highSecuritySetEvents: HighSecuritySetEventData[];
     wormholeNativeTransferredEvents: WormholeNativeTransferredEvent[];

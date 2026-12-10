@@ -2,6 +2,7 @@ import {Entity as Entity_, Column as Column_, PrimaryColumn as PrimaryColumn_, M
 import {Block} from "./block.model"
 import {Extrinsic} from "./extrinsic.model"
 import {Account} from "./account.model"
+import {ReversibleTransferStatus} from "./_reversibleTransferStatus"
 import {Event} from "./event.model"
 
 @Entity_()
@@ -49,6 +50,10 @@ export class ScheduledReversibleTransfer {
     @Index_()
     @DateTimeColumn_({nullable: false})
     scheduledAt!: Date
+
+    @Index_()
+    @Column_("varchar", {length: 9, nullable: false})
+    status!: ReversibleTransferStatus
 
     @OneToOne_(() => Event, e => e.scheduledReversibleTransfer)
     event!: Event | undefined | null

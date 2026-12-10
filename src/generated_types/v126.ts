@@ -418,25 +418,6 @@ export const IdAmount: sts.Type<IdAmount> = sts.struct(() => {
     }
 })
 
-export const RuntimeHoldReason: sts.Type<RuntimeHoldReason> = sts.closedEnum(() => {
-    return  {
-        Preimage: HoldReason,
-        ReversibleTransfers: Type_36,
-    }
-})
-
-export const Type_36: sts.Type<Type_36> = sts.closedEnum(() => {
-    return  {
-        ScheduledTransfer: sts.unit(),
-    }
-})
-
-export const HoldReason: sts.Type<HoldReason> = sts.closedEnum(() => {
-    return  {
-        Preimage: sts.unit(),
-    }
-})
-
 export interface AccountData {
     free: bigint
     reserved: bigint
@@ -774,6 +755,25 @@ export const BlockNumberOrTimestamp: sts.Type<BlockNumberOrTimestamp> = sts.clos
     return  {
         BlockNumber: sts.number(),
         Timestamp: sts.bigint(),
+    }
+})
+
+export const RuntimeHoldReason: sts.Type<RuntimeHoldReason> = sts.closedEnum(() => {
+    return  {
+        Preimage: HoldReason,
+        ReversibleTransfers: Type_36,
+    }
+})
+
+export const Type_36: sts.Type<Type_36> = sts.closedEnum(() => {
+    return  {
+        ScheduledTransfer: sts.unit(),
+    }
+})
+
+export const HoldReason: sts.Type<HoldReason> = sts.closedEnum(() => {
+    return  {
+        Preimage: sts.unit(),
     }
 })
 

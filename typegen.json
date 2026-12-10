@@ -36,7 +36,11 @@
                 "Locked",
                 "Unlocked",
                 "Frozen",
-                "Thawed"
+                "Thawed",
+                "Held",
+                "Released",
+                "BurnedHeld",
+                "TransferOnHold"
             ],
             "calls": [],
             "storage": ["Account", "Holds", "TotalIssuance"],
