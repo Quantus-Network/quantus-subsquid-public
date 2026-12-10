@@ -166,6 +166,18 @@ type Transfer
     event: Event @derivedFrom(field: "transfer")
 }
 
+"Lifecycle state of a scheduled reversible transfer"
+enum ReversibleTransferStatus {
+    "Scheduled; the amount is on hold in the sender's reserved balance"
+    PENDING
+    "Executed and paid to the recipient"
+    EXECUTED
+    "Execution ran but the inner transfer failed; the amount went back to the sender"
+    FAILED
+    "Cancelled before execution"
+    CANCELLED
+}
+
 type ScheduledReversibleTransfer @entity {
     id: ID!
     block: Block!
@@ -178,6 +190,7 @@ type ScheduledReversibleTransfer @entity {
     fee: BigInt!
     txId: String! @index
     scheduledAt: DateTime! @index
+    status: ReversibleTransferStatus! @index
     event: Event @derivedFrom(field: "scheduledReversibleTransfer")
 }
 

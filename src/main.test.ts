@@ -34,6 +34,7 @@ import {
     Block,
     Account,
     ScheduledReversibleTransfer,
+    ReversibleTransferStatus,
     ExecutedReversibleTransfer,
     CancelledReversibleTransfer,
     WormholeExtrinsic,
@@ -45,6 +46,7 @@ import {
     HighSecuritySet,
 } from "./model";
 import { multisigProposalKey, bytesToHex, computeProposalBurnedFee, ProposalFeeParams } from "./helper";
+import { ss58Encode } from "./utils/ss58";
 
 const mockStore = {
     findBy: async (): Promise<any[]> => [],
@@ -327,6 +329,115 @@ describe("createReversibleTransfers", () => {
             ),
         ).rejects.toThrow(/evt-bad/);
     });
+
+    describe("status", () => {
+        const scheduleEvent = (txId: string): ReversibleTransferEvent => ({
+            id: `evt-${txId}`,
+            txId,
+            from: "from-address",
+            to: "to-address",
+            amount: 100n,
+            block: "block-1",
+            timestamp: new Date(),
+            scheduledAt: new Date(Date.now() + 10000),
+        });
+        const cancelEvent = (txId: string): ReversibleTransferCancelledEvent => ({
+            id: `evt-cancel-${txId}`,
+            txId,
+            who: "from-address",
+            block: "block-1",
+            timestamp: new Date(),
+        });
+        const executeEvent = (txId: string, result: string): ReversibleTransferExecutedEvent => ({
+            id: `evt-exec-${txId}`,
+            txId,
+            result,
+            block: "block-1",
+            timestamp: new Date(),
+        });
+        const storedPending = (txId: string) => ({
+            id: `stored-${txId}`,
+            txId,
+            from: mockAccounts.get("from-address"),
+            to: mockAccounts.get("to-address"),
+            amount: 100n,
+            block: mockBlocks.get("block-1"),
+            timestamp: new Date(),
+            scheduledAt: new Date(),
+            status: ReversibleTransferStatus.PENDING,
+        });
+        const run = (
+            scheduled: ReversibleTransferEvent[],
+            cancelled: ReversibleTransferCancelledEvent[],
+            executed: ReversibleTransferExecutedEvent[],
+        ) =>
+            createReversibleTransfers(
+                mockCtx,
+                scheduled,
+                cancelled,
+                executed,
+                mockAccounts,
+                mockBlocks,
+                mockExtrinsics,
+            );
+
+        it("creates a scheduled transfer as PENDING", async () => {
+            const result = await run([scheduleEvent("tx-1")], [], []);
+
+            expect(result.scheduledReversibles[0].status).toEqual(ReversibleTransferStatus.PENDING);
+        });
+
+        it("marks a transfer cancelled in the same batch as CANCELLED", async () => {
+            const result = await run([scheduleEvent("tx-1")], [cancelEvent("tx-1")], []);
+
+            expect(result.scheduledReversibles[0].status).toEqual(ReversibleTransferStatus.CANCELLED);
+        });
+
+        it("marks a transfer executed Ok in the same batch as EXECUTED", async () => {
+            const result = await run([scheduleEvent("tx-1")], [], [executeEvent("tx-1", "Ok")]);
+
+            expect(result.scheduledReversibles[0].status).toEqual(ReversibleTransferStatus.EXECUTED);
+        });
+
+        it("marks a transfer whose execution returned Err as FAILED", async () => {
+            const result = await run([scheduleEvent("tx-1")], [], [executeEvent("tx-1", "Err")]);
+
+            expect(result.scheduledReversibles[0].status).toEqual(ReversibleTransferStatus.FAILED);
+        });
+
+        it("marks a transfer scheduled in an earlier batch as EXECUTED and returns it for upsert", async () => {
+            const stored = storedPending("tx-old");
+            (mockStore as any).find = async () => [stored];
+
+            const result = await run([], [], [executeEvent("tx-old", "Ok")]);
+
+            expect(stored.status).toEqual(ReversibleTransferStatus.EXECUTED);
+            expect(result.scheduledReversiblesToUpsert).toEqual([stored]);
+            expect(result.scheduledReversibles).toHaveLength(0);
+        });
+
+        it("marks a transfer scheduled in an earlier batch as CANCELLED and returns it for upsert", async () => {
+            const stored = storedPending("tx-old");
+            (mockStore as any).find = async () => [stored];
+
+            const result = await run([], [cancelEvent("tx-old")], []);
+
+            expect(stored.status).toEqual(ReversibleTransferStatus.CANCELLED);
+            expect(result.scheduledReversiblesToUpsert).toEqual([stored]);
+            expect(result.scheduledReversibles).toHaveLength(0);
+        });
+
+        it("leaves transfers scheduled in this batch out of the upsert list", async () => {
+            const result = await run(
+                [scheduleEvent("tx-1"), scheduleEvent("tx-2")],
+                [cancelEvent("tx-1")],
+                [executeEvent("tx-2", "Ok")],
+            );
+
+            expect(result.scheduledReversibles).toHaveLength(2);
+            expect(result.scheduledReversiblesToUpsert).toHaveLength(0);
+        });
+    });
 });
 
 const MULTISIG_ADDR = "qzjUYyuN4L3HKmBPMxHvK2n8HYnaLZcQvLSQTgdwB2nQ1g2mc";
@@ -499,6 +610,10 @@ describe("createMultisigProposals", () => {
         unlockedEvents: [],
         frozenEvents: [],
         thawedEvents: [],
+        heldEvents: [],
+        releasedEvents: [],
+        burnedHeldEvents: [],
+        transferOnHoldEvents: [],
         errorEvents: [],
         highSecuritySetEvents: [],
         wormholeNativeTransferredEvents: [],
@@ -1473,6 +1588,10 @@ const emptyProcessedEvents = (): ProcessedEvents => ({
     unlockedEvents: [],
     frozenEvents: [],
     thawedEvents: [],
+    heldEvents: [],
+    releasedEvents: [],
+    burnedHeldEvents: [],
+    transferOnHoldEvents: [],
     errorEvents: [],
     highSecuritySetEvents: [],
     wormholeNativeTransferredEvents: [],
@@ -1776,6 +1895,172 @@ describe("updateAndCreateAccounts — block-1 genesis leaves", () => {
         const { accounts } = await updateAndCreateAccounts(mockCtx as any, events);
 
         expect(accounts.get(POT)?.free).toEqual(GENESIS_BALANCE + REWARD);
+    });
+});
+
+describe("updateAndCreateAccounts — held balances", () => {
+    const SENDER = "qzHoldSender";
+    const RECIPIENT = "qzHoldRecipient";
+    const GUARDIAN = "qzHoldGuardian";
+    const EXT_ID = "0000000002-abcde-000001";
+    // Amounts of the guardian cancel in Planck block 1,146,051 (1% volume fee burned).
+    const AMOUNT = 10_000_000_000n;
+    const FEE = 100_000_000n;
+    const SEIZED = AMOUNT - FEE;
+    const STARTING_FREE = 50_000_000_000n;
+
+    const ctxWithSender = (free: bigint, reserved: bigint) =>
+        ({
+            blocks: [{ header: { id: "block-2", height: 2 } }],
+            store: {
+                findBy: async (): Promise<any[]> => [
+                    new Account({
+                        id: SENDER,
+                        free,
+                        reserved,
+                        frozen: 0n,
+                        lastUpdated: 1,
+                        isDepositOnly: false,
+                        privacyDeposits: "[]",
+                    }),
+                ],
+                find: async (): Promise<any[]> => [],
+                findOneBy: async (): Promise<any> => null,
+            },
+        }) as any;
+    /** Sender with nothing on hold. */
+    const idleSender = () => ctxWithSender(STARTING_FREE, 0n);
+    /** Sender after an earlier batch indexed the Held of a scheduled transfer. */
+    const holdingSender = () => ctxWithSender(STARTING_FREE - AMOUNT, AMOUNT);
+
+    const baseEvent = { block: "block-2", timestamp: new Date() };
+    const balanceEvent = (id: string, amount: bigint, extrinsicId?: string) => ({
+        id,
+        ...baseEvent,
+        extrinsicId,
+        who: SENDER,
+        amount,
+    });
+    const leaf = (id: string, to: string, amount: bigint, extrinsicId?: string): WormholeNativeTransferredEvent => ({
+        id,
+        ...baseEvent,
+        eventIndex: 0,
+        fee: 0n,
+        extrinsicId,
+        from: SENDER,
+        to,
+        amount,
+        transferCount: 0n,
+        leafIndex: 0n,
+    });
+    const seizure = (dest: string, amount: bigint) => ({
+        id: "evt-transfer-on-hold",
+        ...baseEvent,
+        extrinsicId: EXT_ID,
+        source: SENDER,
+        dest,
+        amount,
+    });
+
+    it("moves the amount from free to reserved on Balances.Held", async () => {
+        const events = emptyProcessedEvents();
+        events.heldEvents.push(balanceEvent("evt-held", AMOUNT, EXT_ID));
+
+        const { accounts } = await updateAndCreateAccounts(idleSender(), events);
+
+        expect(accounts.get(SENDER)?.free).toEqual(STARTING_FREE - AMOUNT);
+        expect(accounts.get(SENDER)?.reserved).toEqual(AMOUNT);
+    });
+
+    it("leaves free and reserved unchanged when Held and Released land in one batch", async () => {
+        const events = emptyProcessedEvents();
+        events.heldEvents.push(balanceEvent("evt-held", AMOUNT, EXT_ID));
+        events.releasedEvents.push(balanceEvent("evt-released", AMOUNT, EXT_ID));
+
+        const { accounts } = await updateAndCreateAccounts(idleSender(), events);
+
+        expect(accounts.get(SENDER)?.free).toEqual(STARTING_FREE);
+        expect(accounts.get(SENDER)?.reserved).toEqual(0n);
+    });
+
+    it("debits the sender once when an execution emits Released and then NativeTransferred", async () => {
+        const events = emptyProcessedEvents();
+        // Scheduler hook context: no extrinsic.
+        events.releasedEvents.push(balanceEvent("evt-released", AMOUNT));
+        events.wormholeNativeTransferredEvents.push(leaf("evt-nt", RECIPIENT, AMOUNT));
+
+        const { accounts } = await updateAndCreateAccounts(holdingSender(), events);
+
+        expect(accounts.get(SENDER)?.free).toEqual(STARTING_FREE - AMOUNT);
+        expect(accounts.get(SENDER)?.reserved).toEqual(0n);
+        expect(accounts.get(RECIPIENT)?.free).toEqual(AMOUNT);
+    });
+
+    it("returns the amount to free when a failed execution emits Released alone", async () => {
+        const events = emptyProcessedEvents();
+        events.releasedEvents.push(balanceEvent("evt-released", AMOUNT));
+
+        const { accounts } = await updateAndCreateAccounts(holdingSender(), events);
+
+        expect(accounts.get(SENDER)?.free).toEqual(STARTING_FREE);
+        expect(accounts.get(SENDER)?.reserved).toEqual(0n);
+    });
+
+    it("takes a BurnedHeld fee out of reserved and leaves free untouched", async () => {
+        const events = emptyProcessedEvents();
+        events.burnedHeldEvents.push(balanceEvent("evt-burned-held", FEE, EXT_ID));
+
+        const { accounts } = await updateAndCreateAccounts(holdingSender(), events);
+
+        expect(accounts.get(SENDER)?.free).toEqual(STARTING_FREE - AMOUNT);
+        expect(accounts.get(SENDER)?.reserved).toEqual(AMOUNT - FEE);
+    });
+
+    it("settles a guardian cancel: sender loses the held amount, guardian is credited once", async () => {
+        const events = emptyProcessedEvents();
+        events.burnedHeldEvents.push(balanceEvent("evt-burned-held", FEE, EXT_ID));
+        events.transferOnHoldEvents.push(seizure(GUARDIAN, SEIZED));
+        // The runtime mirrors the TransferOnHold as a wormhole leaf.
+        events.wormholeNativeTransferredEvents.push(leaf("evt-nt", GUARDIAN, SEIZED, EXT_ID));
+
+        const { accounts } = await updateAndCreateAccounts(holdingSender(), events);
+
+        expect(accounts.get(SENDER)?.free).toEqual(STARTING_FREE - AMOUNT);
+        expect(accounts.get(SENDER)?.reserved).toEqual(0n);
+        expect(accounts.get(GUARDIAN)?.free).toEqual(SEIZED);
+    });
+
+    it("accepts a TransferOnHold mirrored by several split leaves", async () => {
+        const events = emptyProcessedEvents();
+        events.burnedHeldEvents.push(balanceEvent("evt-burned-held", FEE, EXT_ID));
+        events.transferOnHoldEvents.push(seizure(GUARDIAN, SEIZED));
+        events.wormholeNativeTransferredEvents.push(leaf("evt-nt-1", GUARDIAN, SEIZED - 1_000n, EXT_ID));
+        events.wormholeNativeTransferredEvents.push(leaf("evt-nt-2", GUARDIAN, 1_000n, EXT_ID));
+
+        const { accounts } = await updateAndCreateAccounts(holdingSender(), events);
+
+        expect(accounts.get(SENDER)?.free).toEqual(STARTING_FREE - AMOUNT);
+        expect(accounts.get(SENDER)?.reserved).toEqual(0n);
+        expect(accounts.get(GUARDIAN)?.free).toEqual(SEIZED);
+    });
+
+    it("treats a self-directed TransferOnHold, which gets no leaf, as a release", async () => {
+        const events = emptyProcessedEvents();
+        events.transferOnHoldEvents.push(seizure(SENDER, AMOUNT));
+
+        const { accounts } = await updateAndCreateAccounts(holdingSender(), events);
+
+        expect(accounts.get(SENDER)?.free).toEqual(STARTING_FREE);
+        expect(accounts.get(SENDER)?.reserved).toEqual(0n);
+    });
+
+    it("fails when a cross-account TransferOnHold has no NativeTransferred covering it", async () => {
+        const events = emptyProcessedEvents();
+        events.transferOnHoldEvents.push(seizure(GUARDIAN, SEIZED));
+        // A leaf of another extrinsic does not cover it.
+        events.wormholeNativeTransferredEvents.push(leaf("evt-nt-other", GUARDIAN, SEIZED, "0000000002-abcde-000002"));
+
+        await expect(updateAndCreateAccounts(holdingSender(), events)).rejects.toThrow(/evt-transfer-on-hold/);
     });
 });
 
@@ -2332,5 +2617,59 @@ describe("extrinsic replayed in a later block (same hash)", () => {
 
         expect(extrinsics.get(REPLAY_ID)!.id).toEqual(`${REPLAYED_HASH}-${REPLAY_ID}`);
         expect(extrinsics.get(REPLAY_ID)!.hash).toEqual(REPLAYED_HASH);
+    });
+});
+
+describe("processBlockchainData — hold events", () => {
+    const SENDER = "0x" + "11".repeat(32);
+    const GUARDIAN = "0x" + "22".repeat(32);
+    const EXT_ID = "0001146051-2f64a-000001";
+    const REASON = { __kind: "ReversibleTransfers", value: { __kind: "ScheduledTransfer" } };
+    const runtime = {
+        events: { checkType: () => true },
+        decodeJsonEventRecordArguments: (event: { args: unknown }) => event.args,
+    };
+    const header = { id: "block-1146051", height: 1146051, hash: "0xblock", timestamp: 1_700_000_000_000 };
+    const extrinsic = { id: EXT_ID, hash: "0xext", index: 1, success: true, fee: 1n };
+    const chainEvent = (index: number, name: string, args: Record<string, unknown>) => ({
+        id: `evt-${index}`,
+        index,
+        name,
+        args,
+        extrinsic,
+        block: { _runtime: runtime },
+    });
+
+    it("collects Held, Released, BurnedHeld and TransferOnHold with ss58 addresses", async () => {
+        const ctx = {
+            blocks: [
+                {
+                    header,
+                    events: [
+                        chainEvent(0, "Balances.Held", { reason: REASON, who: SENDER, amount: 10n }),
+                        chainEvent(1, "Balances.Released", { reason: REASON, who: SENDER, amount: 4n }),
+                        chainEvent(2, "Balances.BurnedHeld", { reason: REASON, who: SENDER, amount: 1n }),
+                        chainEvent(3, "Balances.TransferOnHold", {
+                            reason: REASON,
+                            source: SENDER,
+                            dest: GUARDIAN,
+                            amount: 5n,
+                        }),
+                    ],
+                },
+            ],
+            store: { find: async (): Promise<any[]> => [], findBy: async (): Promise<any[]> => [] },
+        } as any;
+
+        const processed = await processBlockchainData(ctx);
+
+        const sender = ss58Encode(SENDER);
+        const base = { block: header.id, timestamp: new Date(header.timestamp), extrinsicId: EXT_ID };
+        expect(processed.heldEvents).toEqual([{ id: "evt-0", ...base, who: sender, amount: 10n }]);
+        expect(processed.releasedEvents).toEqual([{ id: "evt-1", ...base, who: sender, amount: 4n }]);
+        expect(processed.burnedHeldEvents).toEqual([{ id: "evt-2", ...base, who: sender, amount: 1n }]);
+        expect(processed.transferOnHoldEvents).toEqual([
+            { id: "evt-3", ...base, source: sender, dest: ss58Encode(GUARDIAN), amount: 5n },
+        ]);
     });
 });

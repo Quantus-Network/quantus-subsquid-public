@@ -296,3 +296,64 @@ export const thawed =  {
         })
     ),
 }
+
+export const held =  {
+    name: 'Balances.Held',
+    /**
+     * Some balance was placed on hold.
+     */
+    v126: new EventType(
+        'Balances.Held',
+        sts.struct({
+            reason: v126.RuntimeHoldReason,
+            who: v126.AccountId32,
+            amount: sts.bigint(),
+        })
+    ),
+}
+
+export const burnedHeld =  {
+    name: 'Balances.BurnedHeld',
+    /**
+     * Held balance was burned from an account.
+     */
+    v126: new EventType(
+        'Balances.BurnedHeld',
+        sts.struct({
+            reason: v126.RuntimeHoldReason,
+            who: v126.AccountId32,
+            amount: sts.bigint(),
+        })
+    ),
+}
+
+export const transferOnHold =  {
+    name: 'Balances.TransferOnHold',
+    /**
+     * A transfer of `amount` on hold from `source` to `dest` was initiated.
+     */
+    v126: new EventType(
+        'Balances.TransferOnHold',
+        sts.struct({
+            reason: v126.RuntimeHoldReason,
+            source: v126.AccountId32,
+            dest: v126.AccountId32,
+            amount: sts.bigint(),
+        })
+    ),
+}
+
+export const released =  {
+    name: 'Balances.Released',
+    /**
+     * Some balance was released from hold.
+     */
+    v126: new EventType(
+        'Balances.Released',
+        sts.struct({
+            reason: v126.RuntimeHoldReason,
+            who: v126.AccountId32,
+            amount: sts.bigint(),
+        })
+    ),
+}

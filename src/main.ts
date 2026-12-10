@@ -19,6 +19,7 @@ import {
     Transfer,
     Block,
     ScheduledReversibleTransfer,
+    ReversibleTransferStatus,
     ExecutedReversibleTransfer,
     CancelledReversibleTransfer,
     Event,
@@ -66,6 +67,7 @@ import {
     BalanceSetEvent,
     ReserveRepatriatedEvent,
     BalanceEventData,
+    TransferOnHoldEvent,
     MinerRewardEvent,
     TreasuryRewardEvent,
     FeesCollectedEvent,
@@ -178,15 +180,16 @@ if (process.env.NODE_ENV != "test") {
             processedEvents.blocks,
         );
 
-        const { scheduledReversibles, executedReversibles, cancelledReversibles } = await createReversibleTransfers(
-            ctx,
-            processedEvents.reversibleTransferEvents,
-            processedEvents.reversibleTransferCancelledEvents,
-            processedEvents.reversibleTransferExecutedEvents,
-            accounts,
-            processedEvents.blocks,
-            extrinsics,
-        );
+        const { scheduledReversibles, scheduledReversiblesToUpsert, executedReversibles, cancelledReversibles } =
+            await createReversibleTransfers(
+                ctx,
+                processedEvents.reversibleTransferEvents,
+                processedEvents.reversibleTransferCancelledEvents,
+                processedEvents.reversibleTransferExecutedEvents,
+                accounts,
+                processedEvents.blocks,
+                extrinsics,
+            );
 
         const multisigs = createMultisigs(
             processedEvents.multisigCreatedEvents,
@@ -370,6 +373,7 @@ if (process.env.NODE_ENV != "test") {
         await ctx.store.upsert(blocks);
         await ctx.store.insert([...extrinsics.values()]);
         await ctx.store.insert(scheduledReversibles);
+        await ctx.store.upsert(scheduledReversiblesToUpsert);
         await ctx.store.insert(transfers);
         await ctx.store.insert(minerRewards);
         await ctx.store.upsert([...accountStatsMap.values()]);
@@ -503,6 +507,10 @@ export async function processBlockchainData(ctx: ProcessorContext<Store>): Promi
     const unlockedEvents: AccountBalanceEvent[] = [];
     const frozenEvents: AccountBalanceEvent[] = [];
     const thawedEvents: AccountBalanceEvent[] = [];
+    const heldEvents: AccountBalanceEvent[] = [];
+    const releasedEvents: AccountBalanceEvent[] = [];
+    const burnedHeldEvents: AccountBalanceEvent[] = [];
+    const transferOnHoldEvents: TransferOnHoldEvent[] = [];
     const reversibleTransferEvents: ReversibleTransferEvent[] = [];
     const reversibleTransferCancelledEvents: ReversibleTransferCancelledEvent[] = [];
     const reversibleTransferExecutedEvents: ReversibleTransferExecutedEvent[] = [];
@@ -851,6 +859,55 @@ export async function processBlockchainData(ctx: ProcessorContext<Store>): Promi
                         who: ss58Encode(who),
                     });
 
+                    break;
+                }
+                case events.balances.held.name: {
+                    const { who, amount } = events.balances.held.v126.decode(event);
+                    heldEvents.push({
+                        id: event.id,
+                        block: block.header.id,
+                        timestamp: new Date(block.header.timestamp),
+                        extrinsicId: extrinsicId,
+                        who: ss58Encode(who),
+                        amount: amount,
+                    });
+                    break;
+                }
+                case events.balances.released.name: {
+                    const { who, amount } = events.balances.released.v126.decode(event);
+                    releasedEvents.push({
+                        id: event.id,
+                        block: block.header.id,
+                        timestamp: new Date(block.header.timestamp),
+                        extrinsicId: extrinsicId,
+                        who: ss58Encode(who),
+                        amount: amount,
+                    });
+                    break;
+                }
+                case events.balances.burnedHeld.name: {
+                    const { who, amount } = events.balances.burnedHeld.v126.decode(event);
+                    burnedHeldEvents.push({
+                        id: event.id,
+                        block: block.header.id,
+                        timestamp: new Date(block.header.timestamp),
+                        extrinsicId: extrinsicId,
+                        who: ss58Encode(who),
+                        amount: amount,
+                    });
+                    break;
+                }
+                case events.balances.transferOnHold.name: {
+                    const { source, dest, amount } = events.balances.transferOnHold.v126.decode(event);
+                    transferOnHoldEvents.push({
+                        id: event.id,
+                        block: block.header.id,
+                        timestamp: new Date(block.header.timestamp),
+                        extrinsicId: extrinsicId,
+                        source: ss58Encode(source),
+                        dest: ss58Encode(dest),
+                        amount: amount,
+                    });
                     break;
                 }
                 case events.balances.locked.name: {
@@ -1336,6 +1393,10 @@ export async function processBlockchainData(ctx: ProcessorContext<Store>): Promi
         unlockedEvents,
         frozenEvents,
         thawedEvents,
+        heldEvents,
+        releasedEvents,
+        burnedHeldEvents,
+        transferOnHoldEvents,
         errorEvents,
         highSecuritySetEvents,
         wormholeNativeTransferredEvents,
@@ -1420,6 +1481,37 @@ async function setProposalCall(
 
 const STORAGE_CLEARED_DECODE_ERROR = "storage cleared at creation block";
 
+/**
+ * Every cross-account Balances.TransferOnHold must be covered by Wormhole.NativeTransferred
+ * leaves of the same extrinsic and direction (one credit can be split over several leaves).
+ * The balance handling relies on those leaves for the debit and the credit, so a
+ * TransferOnHold without them would silently corrupt both accounts.
+ */
+function assertTransfersOnHoldAreMirrored(processedEvents: ProcessedEvents): void {
+    const key = (extrinsicId: string, from: string, to: string) => `${extrinsicId}|${from}|${to}`;
+
+    const mirrored = new Map<string, bigint>();
+    for (const t of processedEvents.wormholeNativeTransferredEvents) {
+        if (!t.extrinsicId) continue;
+        const k = key(t.extrinsicId, t.from, t.to);
+        mirrored.set(k, (mirrored.get(k) ?? 0n) + t.amount);
+    }
+
+    const seized = new Map<string, bigint>();
+    for (const t of processedEvents.transferOnHoldEvents) {
+        // The runtime records no leaf for a self-directed or zero-amount credit.
+        if (t.source === t.dest || t.amount === 0n) continue;
+        assert(t.extrinsicId, `TransferOnHold ${t.id} has no extrinsic`);
+        const k = key(t.extrinsicId, t.source, t.dest);
+        const total = (seized.get(k) ?? 0n) + t.amount;
+        seized.set(k, total);
+        assert(
+            (mirrored.get(k) ?? 0n) >= total,
+            `TransferOnHold ${t.id} has no matching NativeTransferred covering ${total}`,
+        );
+    }
+}
+
 export async function updateAndCreateAccounts(
     ctx: ProcessorContext<Store>,
     processedEvents: ProcessedEvents,
@@ -1456,6 +1548,13 @@ export async function updateAndCreateAccounts(
     for (const t of processedEvents.unlockedEvents) accountIds.add(t.who);
     for (const t of processedEvents.frozenEvents) accountIds.add(t.who);
     for (const t of processedEvents.thawedEvents) accountIds.add(t.who);
+    for (const t of processedEvents.heldEvents) accountIds.add(t.who);
+    for (const t of processedEvents.releasedEvents) accountIds.add(t.who);
+    for (const t of processedEvents.burnedHeldEvents) accountIds.add(t.who);
+    for (const t of processedEvents.transferOnHoldEvents) {
+        accountIds.add(t.source);
+        accountIds.add(t.dest);
+    }
     for (const t of processedEvents.reversibleTransferEvents) {
         accountIds.add(t.from);
         accountIds.add(t.to);
@@ -1707,6 +1806,37 @@ export async function updateAndCreateAccounts(
         who.frozen -= t.amount;
     }
 
+    // Holds live inside the chain's `reserved` balance (scheduled reversible transfers,
+    // preimage deposits).
+    for (const t of processedEvents.heldEvents) {
+        const who = getOrCreateAccount(t.who, lastBlockHeight);
+        who.free -= t.amount;
+        who.reserved += t.amount;
+    }
+
+    for (const t of processedEvents.releasedEvents) {
+        const who = getOrCreateAccount(t.who, lastBlockHeight);
+        who.reserved -= t.amount;
+        who.free += t.amount;
+    }
+
+    for (const t of processedEvents.burnedHeldEvents) {
+        const who = getOrCreateAccount(t.who, lastBlockHeight);
+        who.reserved -= t.amount;
+    }
+
+    // A guardian cancel / recover_funds pays the hold out with `transfer_on_hold`. The
+    // runtime mirrors every cross-account TransferOnHold as NativeTransferred leaves,
+    // already applied above as a debit of the source's free balance and a credit to the
+    // destination. So here the amount only leaves the hold: back to free, where that
+    // debit took it from.
+    assertTransfersOnHoldAreMirrored(processedEvents);
+    for (const t of processedEvents.transferOnHoldEvents) {
+        const source = getOrCreateAccount(t.source, lastBlockHeight);
+        source.reserved -= t.amount;
+        source.free += t.amount;
+    }
+
     // NOTE: The logic for Locked and Unlocked is often application-specific.
     // For now, we'll treat them like Frozen/Thawed.
     for (const t of processedEvents.lockedEvents) {
@@ -1810,6 +1940,7 @@ export async function createReversibleTransfers(
     extrinsics: Map<string, Extrinsic>,
 ): Promise<{
     scheduledReversibles: ScheduledReversibleTransfer[];
+    scheduledReversiblesToUpsert: ScheduledReversibleTransfer[];
     executedReversibles: ExecutedReversibleTransfer[];
     cancelledReversibles: CancelledReversibleTransfer[];
 }> {
@@ -1837,6 +1968,7 @@ export async function createReversibleTransfers(
             timestamp: t.timestamp,
             extrinsic,
             scheduledAt: t.scheduledAt,
+            status: ReversibleTransferStatus.PENDING,
             block,
         });
         scheduledReversibles.push(scheduled);
@@ -1874,6 +2006,8 @@ export async function createReversibleTransfers(
         if (e.result !== "Ok" && e.result !== "Err") {
             throw new Error(`TransactionExecuted ${e.id} has result ${e.result}`);
         }
+        scheduledTransfer.status =
+            e.result === "Ok" ? ReversibleTransferStatus.EXECUTED : ReversibleTransferStatus.FAILED;
 
         executedReversibles.push(
             new ExecutedReversibleTransfer({
@@ -1895,6 +2029,7 @@ export async function createReversibleTransfers(
         assert(scheduledTransfer, `ScheduledReversibleTransfer for txId ${e.txId} not found`);
         const cancelledBy = accounts.get(e.who);
         assert(cancelledBy, `CancelledBy account ${e.who} not found`);
+        scheduledTransfer.status = ReversibleTransferStatus.CANCELLED;
 
         // Link to Extrinsic entity if available
         const extrinsic = e.extrinsicId ? extrinsics.get(e.extrinsicId) : undefined;
@@ -1912,7 +2047,11 @@ export async function createReversibleTransfers(
         );
     }
 
-    return { scheduledReversibles, executedReversibles, cancelledReversibles };
+    // Transfers scheduled in an earlier batch are already stored; all of them were
+    // loaded because this batch executed or cancelled them.
+    const scheduledReversiblesToUpsert = [...existingScheduledByTxId.values()];
+
+    return { scheduledReversibles, scheduledReversiblesToUpsert, executedReversibles, cancelledReversibles };
 }
 
 export function createMultisigs(
