@@ -2,70 +2,11 @@
 
 This guide will help you set up and run a Subsquid-based indexer for a Substrate chain. The indexer tracks balance transfers and can be extended to track other events and calls.
 
-## Prerequisites
+## Running the indexer
 
-- Node.js (v16 or later)
-- Docker
-
-## Setup
-
-1. Install dependencies:
-```bash
-npm install
-```
-
-Install sqd command line 
-
-```bash
-npm install -g @subsquid/cli
-```
-
-2. Create a `.env` file in the root directory with your RPC endpoint:
-```
-RPC_ENDPOINT=ws://localhost:9944  # For local node
-# or
-RPC_ENDPOINT=wss://your-testnet-endpoint  # For testnet
-```
-
-3. Generate types and code for your chain:
-```bash
-sqd typegen
-sqd codegen
-sqd build
-```
-
-## Running the Indexer
-
-`InitialSchema1790849787837` replaces `InitialSchema1790651935090`. TypeORM records applied migrations by name, so a database from the previous migration still looks pending. `sqd migration:apply` and `sqd run` refuse to continue while indexer tables are already present. Drop that database and reindex. The processor rebuilds chain totals from chain history.
-
-**Clean reindex (required for a database created by an earlier migration):**
-```bash
-sqd down
-sqd up
-sqd migration:apply
-sqd run
-```
-
-`sqd down` removes the local Postgres container. `docker-compose-dev.yml` does not mount a data volume, so the next `sqd up` is an empty database.
-
-**Resume when `InitialSchema1790849787837` is already applied:**
-```bash
-sqd up
-sqd run
-```
-
-`ExtrinsicHash1791506849735` applies on top of an existing database without a reindex; it backfills `extrinsic.hash` from `extrinsic.id`.
-
-Start the processor and GraphQL API:
-
-```bash
-sqd run
-```
-
-If you only want to start the processor but not the rest of the system, use this instead
-```bash
-sqd process
-```
+Follow the [local setup guide](QUICK_INSTALL_AND_RUN.md) to configure an RPC endpoint,
+start PostgreSQL and Hasura, and run the processor. It also covers resuming the
+processor and reindexing databases created by the previous initial migration.
 
 ## Development
 
@@ -105,17 +46,10 @@ sqd migration:generate
 
 ## Troubleshooting
 
-If you encounter issues:
-
-1. Make sure Docker is running
-2. Check that your RPC endpoint is correct in `.env`
-3. Drop the database and reindex:
-```bash
-sqd down
-sqd up
-sqd migration:apply
-sqd run
-```
+Check that PostgreSQL and Hasura are healthy and that `RPC_ENDPOINT` in `.env`
+points to the chain you intend to index. See the
+[reindex instructions](QUICK_INSTALL_AND_RUN.md#reindex-an-older-database) if the
+initial migration finds tables created by the previous migration.
 
 ## In case we need to redo this - how to create a new subsquid project
 
