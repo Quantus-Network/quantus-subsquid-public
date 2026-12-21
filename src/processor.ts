@@ -90,6 +90,8 @@ export const processor = new SubstrateBatchProcessor()
             fee: true,
             success: true,
             index: true,
+            version: true,
+            signature: true,
         },
         call: {
             name: true,

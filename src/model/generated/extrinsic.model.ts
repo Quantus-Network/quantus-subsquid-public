@@ -1,6 +1,7 @@
-import {Entity as Entity_, Column as Column_, PrimaryColumn as PrimaryColumn_, StringColumn as StringColumn_, Index as Index_, ManyToOne as ManyToOne_, IntColumn as IntColumn_, DateTimeColumn as DateTimeColumn_, BooleanColumn as BooleanColumn_, BigIntColumn as BigIntColumn_, OneToMany as OneToMany_} from "@subsquid/typeorm-store"
+import {Entity as Entity_, Column as Column_, PrimaryColumn as PrimaryColumn_, StringColumn as StringColumn_, Index as Index_, ManyToOne as ManyToOne_, IntColumn as IntColumn_, DateTimeColumn as DateTimeColumn_, BooleanColumn as BooleanColumn_, BigIntColumn as BigIntColumn_, BytesColumn as BytesColumn_, OneToMany as OneToMany_} from "@subsquid/typeorm-store"
 import {Block} from "./block.model"
 import {Account} from "./account.model"
+import {ExtrinsicMortality} from "./_extrinsicMortality"
 import {Event} from "./event.model"
 
 /**
@@ -79,6 +80,36 @@ export class Extrinsic {
      */
     @BigIntColumn_({nullable: false})
     fee!: bigint
+
+    /**
+     * Complete SCALE-encoded extrinsic, as submitted (null for Wormhole extrinsics, whose proofs are too big to store)
+     */
+    @BytesColumn_({nullable: true})
+    raw!: Uint8Array | undefined | null
+
+    /**
+     * Null for unsigned extrinsics, which carry no era
+     */
+    @Column_("varchar", {length: 8, nullable: true})
+    mortality!: ExtrinsicMortality | undefined | null
+
+    /**
+     * Length of the era in blocks (null unless MORTAL)
+     */
+    @IntColumn_({nullable: true})
+    mortalityPeriod!: number | undefined | null
+
+    /**
+     * First block of the era (null unless MORTAL)
+     */
+    @IntColumn_({nullable: true})
+    validFromBlock!: number | undefined | null
+
+    /**
+     * Last block of the era (null unless MORTAL)
+     */
+    @IntColumn_({nullable: true})
+    validToBlock!: number | undefined | null
 
     /**
      * Events emitted by this extrinsic

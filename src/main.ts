@@ -119,6 +119,8 @@ import {
 } from "./helper";
 import { computeAddressHash, computeAccountIdHash } from "./utils/addressHash";
 import { decodeCallData } from "./utils/decodeCallData";
+import { decodeMortality } from "./utils/mortality";
+import { encodeRawExtrinsic } from "./utils/rawExtrinsic";
 import { resolveDispatchError } from "./utils/resolveDispatchError";
 import { ss58Decode, ss58Encode } from "./utils/ss58";
 
@@ -614,6 +616,9 @@ export async function processBlockchainData(ctx: ProcessorContext<Store>): Promi
                             args: filteredArgs,
                             success: event.extrinsic.success,
                             fee,
+                            // Wormhole proofs are too big to store
+                            raw: pallet === "Wormhole" ? undefined : encodeRawExtrinsic(event.extrinsic),
+                            mortality: decodeMortality(event.extrinsic.signature, block.header.height),
                         });
                     }
                 }
@@ -1922,6 +1927,8 @@ export async function createExtrinsics(
             args: JSON.stringify(data.args),
             success: data.success,
             fee: data.fee,
+            raw: data.raw,
+            ...data.mortality,
         });
 
         extrinsicEntities.set(extrinsicId, extrinsic);
