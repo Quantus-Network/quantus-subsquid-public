@@ -27,6 +27,14 @@ type Account @entity {
     accountEvents: [AccountEvent!] @derivedFrom(field: "account")
 }
 
+"Whether a signed extrinsic expires"
+enum ExtrinsicMortality {
+    "Never expires"
+    IMMORTAL
+    "Can only be included during a limited range of blocks"
+    MORTAL
+}
+
 "An extrinsic (transaction) submitted to the chain"
 type Extrinsic @entity {
     "Extrinsic hash; a replay of the same bytes in a later block gets {hash}-{blockHeight}-{blockHashPrefix}-{indexInBlock}"
@@ -49,6 +57,16 @@ type Extrinsic @entity {
     success: Boolean! @index
     "Transaction fee paid"
     fee: BigInt!
+    "Complete SCALE-encoded extrinsic, as submitted (null for Wormhole extrinsics, whose proofs are too big to store)"
+    raw: Bytes
+    "Null for unsigned extrinsics, which carry no era"
+    mortality: ExtrinsicMortality
+    "Length of the era in blocks (null unless MORTAL)"
+    mortalityPeriod: Int
+    "First block of the era (null unless MORTAL)"
+    validFromBlock: Int
+    "Last block of the era (null unless MORTAL)"
+    validToBlock: Int
     "Events emitted by this extrinsic"
     events: [Event!] @derivedFrom(field: "extrinsic")
 }

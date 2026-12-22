@@ -1,5 +1,6 @@
 export * from "./account.model"
 export * from "./extrinsic.model"
+export * from "./_extrinsicMortality"
 export * from "./event.model"
 export * from "./_eventType"
 export * from "./block.model"

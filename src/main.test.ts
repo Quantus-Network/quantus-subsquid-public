@@ -29,6 +29,7 @@ import {
 import { events, storage } from "./generated_types";
 import {
     Extrinsic,
+    ExtrinsicMortality,
     MultisigProposalStatus,
     Transfer,
     Block,
@@ -47,6 +48,7 @@ import {
 } from "./model";
 import { multisigProposalKey, bytesToHex, computeProposalBurnedFee, ProposalFeeParams } from "./helper";
 import { ss58Encode } from "./utils/ss58";
+import { EXTRINSICS, processorExtrinsic } from "./__fixtures__/extrinsics";
 
 const mockStore = {
     findBy: async (): Promise<any[]> => [],
@@ -2558,33 +2560,25 @@ describe("createMinerRewards", () => {
     });
 });
 
+const SIGNED_ORIGIN = {
+    __kind: "system",
+    value: { __kind: "Signed", value: "0x36ba9b54f22fa558dd12a5c98c8578faa6ad2a4b8935daf096b56603cebbe777" },
+};
+
 describe("extrinsic replayed in a later block (same hash)", () => {
-    const REPLAYED_HASH = "0xea4c5a21fec33f837bb682e932b45fdca6e8a173702bcd634e95ebdf180b6972";
-    const SIGNER = "0x36ba9b54f22fa558dd12a5c98c8578faa6ad2a4b8935daf096b56603cebbe777";
+    const REPLAYED_HASH = EXTRINSICS.transfer.hash;
     const FIRST_ID = "0000188789-2f623-000001";
     const REPLAY_ID = "0000189030-98caf-000001";
 
-    const chainBlock = (height: number, extrinsicId: string) => ({
-        header: { id: `block-${height}`, height, hash: `0xblock${height}`, timestamp: height * 1000 },
-        events: [
-            {
-                id: `${extrinsicId}-event`,
-                name: "System.Remarked",
-                extrinsic: {
-                    id: extrinsicId,
-                    hash: REPLAYED_HASH,
-                    index: 1,
-                    success: true,
-                    fee: 1n,
-                    call: {
-                        name: "Balances.transfer_allow_death",
-                        args: {},
-                        origin: { __kind: "system", value: { __kind: "Signed", value: SIGNER } },
-                    },
-                },
-            },
-        ],
-    });
+    const chainBlock = (height: number, extrinsicId: string) => {
+        const extrinsic = processorExtrinsic(EXTRINSICS.transfer);
+        extrinsic.id = extrinsicId;
+        extrinsic.call!.origin = SIGNED_ORIGIN;
+        return {
+            header: { id: `block-${height}`, height, hash: `0xblock${height}`, timestamp: height * 1000 },
+            events: [{ id: `${extrinsicId}-event`, name: "System.Remarked", extrinsic }],
+        };
+    };
 
     const ctxWith = (blocks: ReturnType<typeof chainBlock>[], indexedExtrinsicIds: string[]) =>
         ({
@@ -2671,5 +2665,73 @@ describe("processBlockchainData — hold events", () => {
         expect(processed.transferOnHoldEvents).toEqual([
             { id: "evt-3", ...base, source: sender, dest: ss58Encode(GUARDIAN), amount: 5n },
         ]);
+    });
+});
+
+describe("raw bytes and mortality of an extrinsic", () => {
+    const EXT_ID = "0000188789-2f623-000001";
+
+    const index = async (extrinsic: unknown, height: number) => {
+        const ctx = {
+            blocks: [
+                {
+                    header: { id: `block-${height}`, height, hash: "0xblock", timestamp: 1_700_000_000_000 },
+                    events: [{ id: "evt", name: "System.Remarked", extrinsic }],
+                },
+            ],
+            store: { find: async (): Promise<any[]> => [], findBy: async (): Promise<any[]> => [] },
+        } as any;
+        const processed = await processBlockchainData(ctx);
+        const { extrinsics } = await createExtrinsics(ctx, processed, new Map(), processed.blocks);
+        return extrinsics.get(EXT_ID)!;
+    };
+
+    const signed = (name: "transfer" | "immortalRemark") => {
+        const extrinsic = processorExtrinsic(EXTRINSICS[name]);
+        extrinsic.id = EXT_ID;
+        extrinsic.call!.origin = SIGNED_ORIGIN;
+        return extrinsic;
+    };
+
+    it("stores the raw bytes and the valid block range of a mortal transaction", async () => {
+        const entity = await index(signed("transfer"), EXTRINSICS.transfer.height);
+
+        expect(bytesToHex(entity.raw!)).toBe(EXTRINSICS.transfer.raw);
+        expect(entity.mortality).toBe(ExtrinsicMortality.MORTAL);
+        expect(entity.validToBlock! - entity.validFromBlock! + 1).toBe(entity.mortalityPeriod);
+        expect(entity.validFromBlock!).toBeLessThan(EXTRINSICS.transfer.height);
+        expect(entity.validToBlock!).toBeGreaterThanOrEqual(EXTRINSICS.transfer.height);
+    });
+
+    it("stores an immortal transaction without a period or range", async () => {
+        const entity = await index(signed("immortalRemark"), EXTRINSICS.immortalRemark.height);
+
+        expect(bytesToHex(entity.raw!)).toBe(EXTRINSICS.immortalRemark.raw);
+        expect(entity.mortality).toBe(ExtrinsicMortality.IMMORTAL);
+        expect(entity.mortalityPeriod).toBeUndefined();
+        expect(entity.validFromBlock).toBeUndefined();
+        expect(entity.validToBlock).toBeUndefined();
+    });
+
+    it("leaves raw and mortality empty for a wormhole proof and never encodes it", async () => {
+        const encode = jest.fn();
+        const entity = await index(
+            {
+                id: EXT_ID,
+                hash: "0xproof",
+                index: 1,
+                success: true,
+                fee: 0n,
+                version: 4,
+                call: { name: "Wormhole.verify_public_batch", args: {}, origin: { __kind: "system" } },
+                encode,
+            },
+            188789,
+        );
+
+        expect(entity.pallet).toBe("Wormhole");
+        expect(entity.raw).toBeUndefined();
+        expect(entity.mortality).toBeUndefined();
+        expect(encode).not.toHaveBeenCalled();
     });
 });

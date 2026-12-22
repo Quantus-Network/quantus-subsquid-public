@@ -1,6 +1,13 @@
 import { ProposalFeeParams } from "./helper";
-import { Block } from "./model";
+import { Block, ExtrinsicMortality } from "./model";
 import { Bounded, Tally } from "./generated_types/v148";
+
+export interface MortalityData {
+    mortality: ExtrinsicMortality;
+    mortalityPeriod?: number;
+    validFromBlock?: number;
+    validToBlock?: number;
+}
 
 export interface ExtrinsicData {
     hash: string;
@@ -13,6 +20,8 @@ export interface ExtrinsicData {
     args: Record<string, unknown>;
     success: boolean;
     fee: bigint;
+    raw?: Uint8Array; // undefined for Wormhole extrinsics
+    mortality?: MortalityData; // undefined for unsigned extrinsics
 }
 
 export interface ReversibleTransferEvent {

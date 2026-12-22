@@ -56,6 +56,8 @@ sqd run
 
 `ExtrinsicHash1791506849735` applies on top of an existing database without a reindex; it backfills `extrinsic.hash` from `extrinsic.id`.
 
+`ExtrinsicRawAndMortality1797858635947` needs a clean reindex: `extrinsic.raw` and the mortality columns come from chain data, so it refuses a database that already holds extrinsics.
+
 Start the processor and GraphQL API:
 
 ```bash
